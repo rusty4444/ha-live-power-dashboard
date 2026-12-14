@@ -35,15 +35,26 @@ export function escapeHtml(value) {
     .replaceAll("'", '&#39;');
 }
 
+const POWER_UNIT_FACTORS = {
+  mW: 0.001,
+  W: 1,
+  kW: 1000,
+  MW: 1000000,
+  GW: 1000000000,
+  // Lower-case fallbacks for sensors that report non-standard casing.
+  w: 1,
+  kw: 1000,
+};
+
 export function readPowerWatts(hass, entityId) {
   if (!entityId || !hass?.states?.[entityId]) return undefined;
   const state = hass.states[entityId];
   const raw = toNumber(state.state, undefined);
   if (raw === undefined) return undefined;
-  const unit = String(state.attributes?.unit_of_measurement || 'W').toLowerCase();
-  if (unit === 'kw') return raw * 1000;
-  if (unit === 'mw') return raw * 1000000;
-  return raw;
+  // Home Assistant power units are case-sensitive: 'mW' is milliwatts, 'MW' is megawatts.
+  const unit = String(state.attributes?.unit_of_measurement || 'W').trim();
+  const factor = POWER_UNIT_FACTORS[unit] ?? POWER_UNIT_FACTORS[unit.toLowerCase()];
+  return factor === undefined ? raw : raw * factor;
 }
 
 /* ─── rolling-window demand-tariff prediction ─── */
@@ -52,11 +63,20 @@ export function readPowerWatts(hass, entityId) {
  * Append a timestamped sample to a rolling window stored in localStorage.
  * Returns the updated window array.
  */
-export function recordRollingSample(entityId, watts, now = Date.now()) {
+export const MIN_SAMPLE_INTERVAL_MS = 15 * 1000;
+
+export function recordRollingSample(entityId, watts, now = Date.now(), minIntervalMs = MIN_SAMPLE_INTERVAL_MS) {
   const key = `lpd_rolling_${entityId}`;
   try {
     const raw = localStorage.getItem(key);
     const window = raw ? JSON.parse(raw) : [];
+    if (!Array.isArray(window)) throw new Error('bad rolling window');
+    // Home Assistant pushes a new hass object on every state change anywhere in
+    // the house, often several times a second. Only keep one sample per interval
+    // so the window (and localStorage) stays bounded and the trend maths, which
+    // assumes a steady cadence, isn't swamped by bursts.
+    const last = window[window.length - 1];
+    if (last && now >= last.t && now - last.t < minIntervalMs) return window;
     window.push({ t: now, w: Math.round(watts) });
     // Keep at most 48 hours of data (2880 entries at 60s intervals)
     const cutoff = now - 48 * 60 * 60 * 1000;
@@ -177,4 +197,13 @@ export function formatPredictionSummary(prediction) {
     ? ` in ~${prediction.minutesToProjected} min`
     : '';
   return `May exceed threshold by ${excess}${timeStr} (${prediction.confidence} confidence)`;
+}
+
+/**
+ * Call the integration's preset API through Home Assistant's authenticated
+ * helper. A plain fetch() carries no access token, so HA answers 401.
+ */
+export async function presetApi(hass, method, payload) {
+  if (!hass?.callApi) throw new Error('Home Assistant API is not available');
+  return hass.callApi(method, 'live_power_dashboard/config', payload);
 }
