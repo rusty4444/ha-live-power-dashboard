@@ -24,21 +24,34 @@ function peakRisk(loadWatts, thresholdWatts) {
 function escapeHtml(value) {
   return String(value ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#39;");
 }
+var POWER_UNIT_FACTORS = {
+  mW: 1e-3,
+  W: 1,
+  kW: 1e3,
+  MW: 1e6,
+  GW: 1e9,
+  // Lower-case fallbacks for sensors that report non-standard casing.
+  w: 1,
+  kw: 1e3
+};
 function readPowerWatts(hass, entityId) {
   if (!entityId || !hass?.states?.[entityId]) return void 0;
   const state = hass.states[entityId];
   const raw = toNumber(state.state, void 0);
   if (raw === void 0) return void 0;
-  const unit = String(state.attributes?.unit_of_measurement || "W").toLowerCase();
-  if (unit === "kw") return raw * 1e3;
-  if (unit === "mw") return raw * 1e6;
-  return raw;
+  const unit = String(state.attributes?.unit_of_measurement || "W").trim();
+  const factor = POWER_UNIT_FACTORS[unit] ?? POWER_UNIT_FACTORS[unit.toLowerCase()];
+  return factor === void 0 ? raw : raw * factor;
 }
-function recordRollingSample(entityId, watts, now = Date.now()) {
+var MIN_SAMPLE_INTERVAL_MS = 15 * 1e3;
+function recordRollingSample(entityId, watts, now = Date.now(), minIntervalMs = MIN_SAMPLE_INTERVAL_MS) {
   const key = `lpd_rolling_${entityId}`;
   try {
     const raw = localStorage.getItem(key);
     const window2 = raw ? JSON.parse(raw) : [];
+    if (!Array.isArray(window2)) throw new Error("bad rolling window");
+    const last = window2[window2.length - 1];
+    if (last && now >= last.t && now - last.t < minIntervalMs) return window2;
     window2.push({ t: now, w: Math.round(watts) });
     const cutoff = now - 48 * 60 * 60 * 1e3;
     const pruned = window2.filter((s) => s.t >= cutoff);
@@ -124,6 +137,10 @@ function predictDemandRisk(stats, thresholdWatts) {
     }
   }
   return { willExceed, confidence, projectedExcessWatts: Math.round(projectedExcess), minutesToProjected };
+}
+async function presetApi(hass, method, payload) {
+  if (!hass?.callApi) throw new Error("Home Assistant API is not available");
+  return hass.callApi(method, "live_power_dashboard/config", payload);
 }
 
 // src/power-dashboard-card.js
@@ -268,9 +285,7 @@ var LivePowerDashboardCard = class extends HTMLElement {
   }
   async _fetchPresets() {
     try {
-      const resp = await fetch("/api/live_power_dashboard/config");
-      if (!resp.ok) return;
-      const data = await resp.json();
+      const data = await presetApi(this._hass, "GET");
       this._presets = (data.dashboards || []).filter((p) => p.id);
     } catch {
       this._presets = [];
@@ -305,15 +320,7 @@ var LivePowerDashboardCard = class extends HTMLElement {
       global_max_w: cfg.global_max_w || null
     };
     try {
-      const resp = await fetch("/api/live_power_dashboard/config", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload)
-      });
-      if (!resp.ok) {
-        alert("Failed to save preset");
-        return;
-      }
+      await presetApi(this._hass, "POST", payload);
       await this._fetchPresets();
       this._currentPresetId = id;
       this.render();

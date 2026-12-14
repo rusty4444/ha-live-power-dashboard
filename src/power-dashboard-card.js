@@ -1,4 +1,4 @@
-import { classifyGridFlow, escapeHtml, formatWatts, peakRisk, readPowerWatts, recordRollingSample, rollingWindowStats, predictDemandRisk, formatPredictionSummary, toNumber } from './power_math.js';
+import { classifyGridFlow, escapeHtml, formatWatts, peakRisk, readPowerWatts, recordRollingSample, rollingWindowStats, predictDemandRisk, formatPredictionSummary, presetApi, toNumber } from './power_math.js';
 
 const CSS = `
 :host{display:block;font-family:var(--primary-font-family,Roboto,Arial,sans-serif)}
@@ -166,9 +166,7 @@ class LivePowerDashboardCard extends HTMLElement {
 
   async _fetchPresets() {
     try {
-      const resp = await fetch('/api/live_power_dashboard/config');
-      if (!resp.ok) return;
-      const data = await resp.json();
+      const data = await presetApi(this._hass, 'GET');
       this._presets = (data.dashboards || []).filter(p => p.id);
     } catch { this._presets = []; }
   }
@@ -200,11 +198,7 @@ class LivePowerDashboardCard extends HTMLElement {
       global_max_w: cfg.global_max_w || null,
     };
     try {
-      const resp = await fetch('/api/live_power_dashboard/config', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      if (!resp.ok) { alert('Failed to save preset'); return; }
+      await presetApi(this._hass, 'POST', payload);
       await this._fetchPresets();
       this._currentPresetId = id;
       this.render();
